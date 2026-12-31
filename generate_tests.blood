@@ -1,0 +1,292 @@
+/// Filesystem tests for FileFetti: in-memory files, collisions, reproducibility and a real temp dir.
+namespace filefetti
+
+priv fn memory_settings(target: str) -> Settings {
+    Settings {
+        target: target.clone(),
+        count: 6,
+        min_size: 0,
+        max_size: 1024,
+        distribution: Distribution.Boundaries,
+        seed: 77,
+        shards: 2,
+        force: false,
+        manifest: true,
+    }
+}
+
+/// Returns the colliding path if `generate` refuses because something exists, and re-raises
+/// unexpected failures to the test.
+priv fn collision_path(s: Settings) -> Option<str> needs { std.sys.Fs } fails { ConfigProblem, std.sys.IoError } {
+    try {
+        let _report: Report = generate(s)?
+        Option.None
+    } catch {
+        FileExists { path } => Option.Some(path.clone()),
+        _ => ?,
+    }
+}
+
+test "generate writes every planned file and a complete manifest in MemFs" {
+    provide { std.sys.MemFs } {
+        let s: Settings = memory_settings("/pile")
+        let report: Report = generate(s)?
+        assert report.target == "/pile"
+        assert report.count == 6
+        assert report.min_size == 0
+        assert report.max_size == 1024
+        assert report.distribution is .Boundaries
+        assert report.seed == 77
+        assert report.shards == 2
+        assert report.manifest_path == Option.Some("/pile/filefetti.manifest")
+
+        let plan: Vec<PlannedFile> = build_plan(6, 0, 1024, Distribution.Boundaries, 77, 2)
+        let manifest: str = std.sys.Fs.read_text("/pile/filefetti.manifest")?
+        assert manifest.starts_with("# filefetti manifest v1\n")
+        assert manifest.contains("# seed 77\n")
+        assert manifest.contains("# distribution boundaries\n")
+        assert manifest.contains("# count 6\n")
+        assert manifest.contains("# min_size 0\n")
+        assert manifest.contains("# max_size 1024\n")
+        assert manifest.contains("# shards 2\n")
+        assert manifest.contains("path\tsize\tblake3\n")
+
+        let total: u64 = 0
+        let rows: u64 = 0
+        for line in manifest.lines() {
+            if line.len() > 0 && !line.starts_with("#") && !line.starts_with("path\t") {
+                rows += 1
+            }
+        }
+        for entry in plan {
+            let path: str = std.path.join("/pile", entry.rel_path)
+            let data: Vec<u8> = std.sys.Fs.read(path)?
+            assert data.len() == entry.size
+            let digest: str = std.enc.hex_32(std.hash.blake3(data))
+            let row: str = "${entry.rel_path}\t${entry.size}\t$digest"
+            assert manifest.contains(row)
+            total += entry.size
+        }
+        assert rows == 6
+        assert report.total_bytes == total
+        assert manifest.contains("# total_bytes $total\n")
+
+        let root: Vec<std.sys.DirEntry> = std.sys.Fs.list("/pile")?
+        assert root.len() == 3
+        let left: Vec<std.sys.DirEntry> = std.sys.Fs.list("/pile/shard-00")?
+        let right: Vec<std.sys.DirEntry> = std.sys.Fs.list("/pile/shard-01")?
+        assert left.len() == 3
+        assert right.len() == 3
+    }
+}
+
+test "same seed reproduces identical files and manifest in any target" {
+    provide { std.sys.MemFs } {
+        let one: Settings = Settings {
+            target: "/one",
+            count: 8,
+            min_size: 4,
+            max_size: 300,
+            distribution: Distribution.Skewed,
+            seed: 9,
+            shards: 1,
+            force: false,
+            manifest: true,
+        }
+        let two: Settings = Settings {
+            target: "/two",
+            ..one.clone()
+        }
+        let three: Settings = Settings {
+            target: "/three",
+            seed: 10,
+            ..one.clone()
+        }
+        let _r1: Report = generate(one)?
+        let _r2: Report = generate(two)?
+        let _r3: Report = generate(three)?
+        let manifest_one: str = std.sys.Fs.read_text("/one/filefetti.manifest")?
+        let manifest_two: str = std.sys.Fs.read_text("/two/filefetti.manifest")?
+        let manifest_three: str = std.sys.Fs.read_text("/three/filefetti.manifest")?
+        assert manifest_one == manifest_two
+        assert manifest_one != manifest_three
+
+        let plan: Vec<PlannedFile> = build_plan(8, 4, 300, Distribution.Skewed, 9, 1)
+        for entry in plan {
+            let left: Vec<u8> = std.sys.Fs.read(std.path.join("/one", entry.rel_path))?
+            let right: Vec<u8> = std.sys.Fs.read(std.path.join("/two", entry.rel_path))?
+            assert left == right
+        }
+        let seed_nine: Vec<u8> = std.sys.Fs.read("/one/fetti-0000.bin")?
+        let seed_ten: Vec<u8> = std.sys.Fs.read("/three/fetti-0000.bin")?
+        assert seed_nine != seed_ten
+    }
+}
+
+test "file bytes follow splitmix_word(seed, index) and empty files hash correctly" {
+    provide { std.sys.MemFs } {
+        let s: Settings = Settings {
+            target: "/pile",
+            count: 4,
+            min_size: 0,
+            max_size: 64,
+            distribution: Distribution.Boundaries,
+            seed: 11,
+            shards: 1,
+            force: false,
+            manifest: true,
+        }
+        let report: Report = generate(s)?
+        let plan: Vec<PlannedFile> = build_plan(4, 0, 64, Distribution.Boundaries, 11, 1)
+        assert plan[0].size == 0
+        assert plan[3].size == 64
+        let empty: Vec<u8> = std.sys.Fs.read("/pile/fetti-0000.bin")?
+        assert empty.len() == 0
+
+        let expected: Vec<u8> = std.rand.stream_bytes(std.rand.splitmix_word(11, 1), plan[1].size)
+        let actual: Vec<u8> = std.sys.Fs.read("/pile/fetti-0001.bin")?
+        assert actual == expected
+        assert report.total_bytes == plan[0].size + plan[1].size + plan[2].size + plan[3].size
+
+        let manifest: str = std.sys.Fs.read_text("/pile/filefetti.manifest")?
+        assert manifest.contains("fetti-0000.bin\t0\taf1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262\n")
+        assert manifest.contains("fetti-0001.bin\t${plan[1].size}\t${std.enc.hex_32(std.hash.blake3(expected))}\n")
+        let root: Vec<std.sys.DirEntry> = std.sys.Fs.list("/pile")?
+        assert root.len() == 5
+    }
+}
+
+test "no-manifest leaves no manifest behind" {
+    provide { std.sys.MemFs } {
+        let s: Settings = Settings {
+            target: "/pile",
+            count: 3,
+            min_size: 0,
+            max_size: 16,
+            distribution: Distribution.Uniform,
+            seed: 2,
+            shards: 1,
+            force: false,
+            manifest: false,
+        }
+        let report: Report = generate(s)?
+        assert report.manifest_path.is_none()
+        assert !std.sys.Fs.exists("/pile/filefetti.manifest")?
+        let root: Vec<std.sys.DirEntry> = std.sys.Fs.list("/pile")?
+        assert root.len() == 3
+    }
+}
+
+test "existing generated files are refused before anything is written" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/pile/shard-01")?
+        std.sys.Fs.write_atomic("/pile/shard-01/fetti-0001.bin", b"keep me")?
+        let collision: Option<str> = collision_path(memory_settings("/pile"))?
+        assert collision == Option.Some("/pile/shard-01/fetti-0001.bin")
+        assert std.sys.Fs.read_text("/pile/shard-01/fetti-0001.bin")? == "keep me"
+        assert !std.sys.Fs.exists("/pile/shard-00")?
+        assert !std.sys.Fs.exists("/pile/shard-01/fetti-0003.bin")?
+        assert !std.sys.Fs.exists("/pile/filefetti.manifest")?
+    }
+}
+
+test "an existing manifest is refused unless disabled or forced" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/pile")?
+        std.sys.Fs.write_atomic("/pile/filefetti.manifest", b"old manifest")?
+        let collision: Option<str> = collision_path(memory_settings("/pile"))?
+        assert collision == Option.Some("/pile/filefetti.manifest")
+        assert !std.sys.Fs.exists("/pile/fetti-0000.bin")?
+
+        let keep_manifest_off: Settings = Settings {
+            target: "/pile",
+            shards: 1,
+            manifest: false,
+            ..memory_settings("/pile")
+        }
+        let _report: Report = generate(keep_manifest_off)?
+        assert std.sys.Fs.exists("/pile/fetti-0000.bin")?
+        assert std.sys.Fs.read_text("/pile/filefetti.manifest")? == "old manifest"
+    }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/pile")?
+        std.sys.Fs.write_atomic("/pile/fetti-0000.bin", b"old contents")?
+        std.sys.Fs.write_atomic("/pile/filefetti.manifest", b"old manifest")?
+        let forced: Settings = Settings {
+            target: "/pile",
+            shards: 1,
+            force: true,
+            ..memory_settings("/pile")
+        }
+        let report: Report = generate(forced)?
+        assert report.count == 6
+        let replaced: Vec<u8> = std.sys.Fs.read("/pile/fetti-0000.bin")?
+        assert replaced.len() == 0
+        let manifest: str = std.sys.Fs.read_text("/pile/filefetti.manifest")?
+        assert manifest.starts_with("# filefetti manifest v1\n")
+        assert manifest.contains("# total_bytes ${report.total_bytes}\n")
+    }
+}
+
+test "generate rejects invalid settings before touching the filesystem" {
+    provide { std.sys.MemFs } {
+        let s: Settings = Settings {
+            target: "/pile",
+            count: 3,
+            shards: 4,
+            ..memory_settings("/pile")
+        }
+        let problem: ConfigProblem = try {
+            let _report: Report = generate(s)?
+            ConfigProblem.NoTarget
+        } catch {
+            FileExists { .. } => ConfigProblem.NoTarget,
+            std.sys.IoError { .. } => ConfigProblem.NoTarget,
+            p => p,
+        }
+        assert problem == ConfigProblem.ShardsAboveCount { shards: 4, count: 3 }
+        assert !std.sys.Fs.exists("/pile")?
+    }
+}
+
+test "generate writes sharded files to a real filesystem directory" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("filefetti")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let target: str = std.path.join(std.r#test.TempDir.path(temp), "pile")
+        let s: Settings = Settings {
+            target: target.clone(),
+            count: 9,
+            min_size: 0,
+            max_size: 2048,
+            distribution: Distribution.Skewed,
+            seed: 123,
+            shards: 3,
+            force: false,
+            manifest: true,
+        }
+        let report: Report = generate(s)?
+        assert report.count == 9
+        let plan: Vec<PlannedFile> = build_plan(9, 0, 2048, Distribution.Skewed, 123, 3)
+        let total: u64 = 0
+        for entry in plan {
+            let path: str = std.path.join(target, entry.rel_path)
+            let data: Vec<u8> = std.sys.Fs.read(path)?
+            assert data.len() == entry.size
+            total += entry.size
+        }
+        assert report.total_bytes == total
+        let manifest_path: str = std.path.join(target, "filefetti.manifest")
+        let manifest: str = std.sys.Fs.read_text(manifest_path)?
+        assert manifest.contains("# shards 3\n")
+        assert manifest.contains("# total_bytes $total\n")
+        assert manifest.contains("shard-02/fetti-0002.bin\t")
+
+        let retry: Settings = Settings {
+            target,
+            ..s.clone()
+        }
+        let collision: Option<str> = collision_path(retry)?
+        assert collision.is_some()
+    }
+}

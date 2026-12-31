@@ -1,0 +1,359 @@
+/// Core FileFetti model: configuration, deterministic size planning, formatting and validation.
+///
+/// Nothing here touches the filesystem, so plans and summaries are cheap to test in memory.
+namespace filefetti
+
+/// Highest number of files one invocation may create.
+pub const MAX_COUNT: u64 = 1_000_000
+
+/// Largest single file the generator will produce (1 GiB).
+pub const MAX_FILE_SIZE: u64 = 1_073_741_824
+
+/// Name of the manifest written at the root of the target directory.
+pub const MANIFEST_NAME: str = "filefetti.manifest"
+
+/// How file sizes are chosen.
+///
+/// `Skewed` (the default) spreads sizes across power-of-two ranges, so tiny files are common
+/// and larger ones show up regularly. `Uniform` treats every byte count in the range equally.
+/// `Boundaries` deliberately includes edge sizes around powers of two before filling any
+/// remaining slots with skewed sizes.
+@derive(std.Eq, std.Show, cli.Value, Copy)
+pub enum Distribution {
+    Skewed,
+    Uniform,
+    Boundaries,
+}
+
+/// CLI spelling of `d`.
+pub fn Distribution.label(d: Distribution) -> str {
+    match d {
+        .Skewed => "skewed",
+        .Uniform => "uniform",
+        .Boundaries => "boundaries",
+    }
+}
+
+/// A validated generation request.
+@derive(std.Eq)
+pub struct Settings {
+    pub target: str,
+    pub count: u64,
+    pub min_size: u64,
+    pub max_size: u64,
+    pub distribution: Distribution,
+    pub seed: u64,
+    pub shards: u64,
+    pub force: bool,
+    pub manifest: bool,
+}
+
+/// One file the generator will write. `rel_path` is relative to the target directory.
+@derive(std.Eq)
+pub struct PlannedFile {
+    pub rel_path: str,
+    pub size: u64,
+}
+
+/// Summary of a completed generation run.
+@derive(std.Eq)
+pub struct Report {
+    pub target: str,
+    pub count: u64,
+    pub total_bytes: u64,
+    pub min_size: u64,
+    pub max_size: u64,
+    pub distribution: Distribution,
+    pub seed: u64,
+    pub shards: u64,
+    pub manifest_path: Option<str>,
+}
+
+/// Raised when a file or the manifest already exists and `--force` was not given.
+@derive(std.Eq, std.Show)
+pub struct FileExists {
+    pub path: str,
+}
+
+/// Something wrong with the requested configuration.
+@derive(std.Eq, std.Show)
+pub enum ConfigProblem {
+    NoTarget,
+    BadSize { flag: str, text: str },
+    ZeroCount,
+    CountTooLarge { count: u64, limit: u64 },
+    MinAboveMax { min_size: u64, max_size: u64 },
+    MaxTooLarge { max_size: u64, limit: u64 },
+    ZeroShards,
+    ShardsAboveCount { shards: u64, count: u64 },
+}
+
+/// Human-readable explanation of `problem`, without the leading `error:` prefix.
+pub fn ConfigProblem.message(problem: ConfigProblem) -> str {
+    match problem {
+        .NoTarget => "the target directory must not be empty",
+        .BadSize { flag, text } => "invalid --$flag size '$text': use bytes or a suffix such as 512, 4KiB, or 2MiB",
+        .ZeroCount => "--count must be at least 1",
+        .CountTooLarge { count, limit } => "--count ($count) exceeds the limit of $limit files",
+        .MinAboveMax { min_size, max_size } => "--min-size ($min_size bytes) is larger than --max-size ($max_size bytes)",
+        .MaxTooLarge { max_size, limit } => "--max-size ($max_size bytes) exceeds the $limit byte limit",
+        .ZeroShards => "--shards must be at least 1",
+        .ShardsAboveCount { shards, count } => "--shards ($shards) cannot exceed --count ($count)",
+    }
+}
+
+/// Reads a byte count: plain digits, or digits followed by a binary suffix.
+///
+/// Accepted suffixes (case-insensitive): `B`, `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`.
+/// Each is a power of 1024. Returns `None` for malformed text or values beyond `u64`.
+pub fn parse_size(text: str) -> Option<u64> {
+    let trimmed: str = text.trim()
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let digits_end: u64 = 0
+    while digits_end < trimmed.len() && trimmed.byte(digits_end) >= '0' && trimmed.byte(digits_end) <= '9' {
+        digits_end += 1
+    }
+    if digits_end == 0 {
+        return .None
+    }
+    let count: u64 = try {
+        let parsed: u64 = std.num.parse_u64(trimmed[0..digits_end])?
+        parsed
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow {} => return .None,
+    }
+    let suffix: str = std.text.ascii_lower_str(trimmed[digits_end..].trim())
+    let factor: u64 = match suffix {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1_048_576,
+        "g" | "gb" | "gib" => 1_073_741_824,
+        _ => return .None,
+    }
+    try {
+        let bytes: u64 = count.checked_mul(factor)?
+        Option.Some(bytes)
+    } catch {
+        std.Overflow {} => Option.None,
+    }
+}
+
+/// Checks `s` for configuration problems that are independent of CLI text parsing.
+pub fn validate(s: Settings) -> Option<ConfigProblem> {
+    if s.target.len() == 0 {
+        return .Some(ConfigProblem.NoTarget)
+    }
+    if s.count == 0 {
+        return .Some(ConfigProblem.ZeroCount)
+    }
+    if s.count > MAX_COUNT {
+        return .Some(ConfigProblem.CountTooLarge { count: s.count, limit: MAX_COUNT })
+    }
+    if s.min_size > s.max_size {
+        return .Some(ConfigProblem.MinAboveMax { min_size: s.min_size, max_size: s.max_size })
+    }
+    if s.max_size > MAX_FILE_SIZE {
+        return .Some(ConfigProblem.MaxTooLarge { max_size: s.max_size, limit: MAX_FILE_SIZE })
+    }
+    if s.shards == 0 {
+        return .Some(ConfigProblem.ZeroShards)
+    }
+    if s.shards > s.count {
+        return .Some(ConfigProblem.ShardsAboveCount { shards: s.shards, count: s.count })
+    }
+    .None
+}
+
+/// Builds the complete file plan without touching the filesystem.
+///
+/// The result depends only on the arguments, so equal inputs always produce equal plans.
+/// Callers should pass validated settings (in particular `count >= 1`, `shards >= 1`,
+/// `min_size <= max_size`, and `shards <= count`).
+pub fn build_plan(
+    count: u64,
+    min_size: u64,
+    max_size: u64,
+    distribution: Distribution,
+    seed: u64,
+    shards: u64,
+) -> Vec<PlannedFile> {
+    let plan: Vec<PlannedFile> = Vec.with_capacity<PlannedFile>(count)
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    let boundary_pool: Vec<u64> = if distribution is .Boundaries {
+        boundary_sizes(min_size, max_size)
+    } else {
+        Vec.new<u64>()
+    }
+    let index_width: u64 = at_least(std.text.decimal_len(count - 1), 4)
+    for index in 0..count {
+        let size: u64 = match distribution {
+            .Skewed => skewed_size(mut rng, min_size, max_size),
+            .Uniform => rng.range_u64(min_size, max_size + 1),
+            .Boundaries => boundary_size_for(index, count, boundary_pool, mut rng, min_size, max_size),
+        }
+        let file_name: str = "fetti-${padded(index, index_width)}.bin"
+        let rel_path: str = if shards == 1 {
+            file_name
+        } else {
+            std.path.join(shard_folder(index % shards, shards), file_name)
+        }
+        plan.push(PlannedFile { rel_path, size })
+    }
+    plan
+}
+
+/// Formats a shard directory name, zero-padded to at least two digits.
+pub fn shard_folder(shard: u64, shards: u64) -> str {
+    let width: u64 = at_least(std.text.decimal_len(shards - 1), 2)
+    "shard-${padded(shard, width)}"
+}
+
+/// Formats a byte count for people, using 1024-based units and at most one decimal place.
+pub fn format_bytes(n: u64) -> str {
+    if n < 1024 {
+        return "$n B"
+    }
+    let units: [str; 4] = ["KiB", "MiB", "GiB", "TiB"]
+    let divisor: u64 = 1024
+    let unit: u64 = 0
+    while unit < 3 && n >= divisor * 1024 {
+        divisor *= 1024
+        unit += 1
+    }
+    let tenths: u64 = (n * 10 + divisor / 2) / divisor
+    if tenths >= 10240 && unit < 3 {
+        divisor *= 1024
+        unit += 1
+        tenths = (n * 10 + divisor / 2) / divisor
+    }
+    let whole: u64 = tenths / 10
+    let fraction: u64 = tenths % 10
+    if fraction == 0 {
+        "$whole ${units[unit]}"
+    } else {
+        "$whole.${fraction} ${units[unit]}"
+    }
+}
+
+/// Text printed after a successful, non-quiet run.
+pub fn summary_text(report: Report) -> str {
+    let file_noun: str = if report.count == 1 { "file" } else { "files" }
+    let shard_noun: str = if report.shards == 1 { "shard" } else { "shards" }
+    let manifest_line: str = match report.manifest_path {
+        .Some(path) => "  manifest: $path\n",
+        .None => "  manifest: none\n",
+    }
+    "filefetti: ${report.count} $file_noun, ${format_bytes(report.total_bytes)} (${report.total_bytes} bytes) -> ${report.target}\n  seed ${report.seed}, ${report.distribution.label()}, sizes ${format_bytes(report.min_size)}..${format_bytes(report.max_size)}, ${report.shards} $shard_noun\n$manifest_line"
+}
+
+/// Zero-pads `value` in decimal to at least `width` characters.
+priv fn padded(value: u64, width: u64) -> str {
+    let out: str = ""
+    let digits: u64 = std.text.decimal_len(value)
+    if digits < width {
+        for _ in 0..(width - digits) {
+            out.push("0")
+        }
+    }
+    out.push_u64(value)
+    out
+}
+
+priv fn at_least(value: u64, floor: u64) -> u64 {
+    if value < floor { floor } else { value }
+}
+
+/// Classic transfer boundaries: zero and small sizes, range endpoints, and 2^k-1, 2^k, 2^k+1.
+priv fn boundary_sizes(min_size: u64, max_size: u64) -> Vec<u64> {
+    let raw: Vec<u64> = Vec.new<u64>()
+    raw.push(min_size)
+    raw.push(max_size)
+    let small: [u64; 4] = [0, 1, 2, 3]
+    for value in small {
+        raw.push(value)
+    }
+    let k: u64 = 1
+    while k <= 30 {
+        let power: u64 = 1 << k
+        raw.push(power - 1)
+        raw.push(power)
+        raw.push(power + 1)
+        k += 1
+    }
+    raw.sort()
+    let kept: Vec<u64> = Vec.new<u64>()
+    for value in raw {
+        if value >= min_size && value <= max_size {
+            if kept.len() == 0 || kept[kept.len() - 1] != value {
+                kept.push(value)
+            }
+        }
+    }
+    kept
+}
+
+/// Chooses one file's size from the boundary pool (or falls back to the skewed tail).
+priv fn boundary_size_for(
+    index: u64,
+    count: u64,
+    boundaries: Vec<u64>,
+    mut rng: std.rand.Rng,
+    min_size: u64,
+    max_size: u64,
+) -> u64 {
+    let n: u64 = boundaries.len()
+    if n == 0 {
+        return min_size
+    }
+    if count >= n {
+        if index < n {
+            return boundaries[index]
+        }
+        return skewed_size(mut rng, min_size, max_size)
+    }
+    if count <= 1 {
+        return boundaries[n - 1]
+    }
+    let position: u64 = (index * (n - 1)) / (count - 1)
+    boundaries[position]
+}
+
+/// About 1 in 16 files is empty when zero is allowed. Non-empty files land in a uniformly
+/// chosen power-of-two bucket (clipped to the requested range), then uniformly inside it.
+priv fn skewed_size(mut rng: std.rand.Rng, min_size: u64, max_size: u64) -> u64 {
+    if min_size >= max_size {
+        return min_size
+    }
+    if max_size == 0 {
+        return 0
+    }
+    if min_size == 0 && rng.below(16) == 0 {
+        return 0
+    }
+    let lowest: u64 = at_least(min_size, 1)
+    if lowest >= max_size {
+        return lowest
+    }
+    let buckets: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let bit_index: u64 = 0
+    while bit_index < 63 && (1u64 << bit_index) <= max_size {
+        let bit: u64 = 1 << bit_index
+        let bucket_top: u64 = if bit_index == 62 { std.u64.MAX } else { (bit << 1) - 1 }
+        let low: u64 = if lowest > bit { lowest } else { bit }
+        let high: u64 = if max_size < bucket_top { max_size } else { bucket_top }
+        if low <= high {
+            buckets.push((low, high))
+        }
+        bit_index += 1
+    }
+    if buckets.len() == 0 {
+        return lowest
+    }
+    let pick: u64 = rng.below(buckets.len())
+    let low: u64 = buckets[pick].0
+    let high: u64 = buckets[pick].1
+    rng.range_u64(low, high + 1)
+}

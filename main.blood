@@ -1,0 +1,102 @@
+/// Command-line entry point for FileFetti.
+namespace filefetti
+
+/// Shower a directory with little, varied test files for transfer checks.
+@derive(cli.Command)
+@cli.Command(name: "filefetti", version: "0.1.0", after_help: "Examples:\n  filefetti ./pile\n  filefetti ./pile -n 500 --max-size 2MiB --shards 10 --seed 7\n  filefetti ./edges -n 40 --min-size 1KiB --max-size 1MiB --distribution boundaries")
+pub struct Args {
+    @cli.Command(positional: true, help: "Directory to fill (created if missing)")
+    target: str,
+    @cli.Command(short: "n", help: "Number of files to create")
+    count: u64 = 100,
+    @cli.Command(long: "min-size", value_name: "SIZE", help: "Smallest file: bytes, or a suffix such as 4KiB or 2MiB")
+    min_size: str = "0",
+    @cli.Command(long: "max-size", value_name: "SIZE", help: "Largest file: bytes, or a suffix such as 4KiB or 2MiB")
+    max_size: str = "64KiB",
+    @cli.Command(long: "distribution", value_name: "MODE", help: "How sizes vary: skewed, uniform, or boundaries")
+    distribution: Distribution = .Skewed,
+    @cli.Command(long: "seed", value_name: "SEED", help: "Seed for reproducible sizes and bytes")
+    seed: u64 = 4660,
+    @cli.Command(long: "shards", value_name: "N", help: "Spread files round-robin across N shard-NN directories")
+    shards: u64 = 1,
+    @cli.Command(short: "f", help: "Overwrite existing generated files and manifest")
+    force: bool,
+    @cli.Command(long: "no-manifest", help: "Do not write filefetti.manifest")
+    no_manifest: bool,
+    @cli.Command(short: "q", help: "Suppress the success summary")
+    quiet: bool,
+}
+
+/// Program entry. Usage errors exit 2; generation failures and I/O errors exit 1.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    cli.run<Args> { args => run(args) }
+}
+
+/// Runs one parsed invocation without touching argv, returning its process exit code.
+pub fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let quiet: bool = args.quiet
+    let settings: Settings = try {
+        settings_from_args(args)?
+    } catch {
+        problem => {
+            std.sys.Stdio.eprintln("error: ${problem.message()}")
+            return 2
+        },
+    }
+    let report: Report = try {
+        generate(settings)?
+    } catch {
+        FileExists { path } => {
+            std.sys.Stdio.eprintln("error: '$path' already exists; pass --force to overwrite")
+            return 1
+        },
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("error: '$path': ${kind.message()}")
+            return 1
+        },
+        problem => {
+            std.sys.Stdio.eprintln("error: ${problem.message()}")
+            return 2
+        },
+    }
+    if quiet {
+        return 0
+    }
+    let text: str = summary_text(report)
+    try {
+        std.sys.Stdio.write_out(text)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+/// Converts parsed CLI arguments into validated settings, reporting the first problem found.
+priv fn settings_from_args(args: Args) -> Settings fails { ConfigProblem } {
+    if args.target.len() == 0 {
+        fail ConfigProblem.NoTarget
+    }
+    let min_size: u64 = match parse_size(args.min_size) {
+        .Some(value) => value,
+        .None => fail ConfigProblem.BadSize { flag: "min-size", text: args.min_size.clone() },
+    }
+    let max_size: u64 = match parse_size(args.max_size) {
+        .Some(value) => value,
+        .None => fail ConfigProblem.BadSize { flag: "max-size", text: args.max_size.clone() },
+    }
+    let settings: Settings = Settings {
+        target: args.target.clone(),
+        count: args.count,
+        min_size,
+        max_size,
+        distribution: args.distribution,
+        seed: args.seed,
+        shards: args.shards,
+        force: args.force,
+        manifest: !args.no_manifest,
+    }
+    if validate(settings) is .Some(problem) {
+        fail problem
+    }
+    settings
+}

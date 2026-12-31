@@ -1,0 +1,6 @@
+/// FileFetti: a confetti cannon of little, varied test files for transfer checks.
+Package {
+    name: "filefetti"
+    version: "0.1.0"
+    entry: "filefetti.main"
+}

@@ -1,0 +1,92 @@
+/// End-to-end tests for the `run` entry point using in-memory services and captured output.
+namespace filefetti
+
+test "run writes files, prints the summary and exits 0" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let args: Args = cli.parse<Args>([
+            "/pile",
+            "-n", "5",
+            "--max-size", "1KiB",
+            "--seed", "8",
+            "--shards", "2",
+        ])?
+        assert run(args) == 0
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err == ""
+        let plan: Vec<PlannedFile> = build_plan(5, 0, 1024, Distribution.Skewed, 8, 2)
+        let total: u64 = 0
+        for entry in plan {
+            total += entry.size
+        }
+        let expected: Report = Report {
+            target: "/pile",
+            count: 5,
+            total_bytes: total,
+            min_size: 0,
+            max_size: 1024,
+            distribution: .Skewed,
+            seed: 8,
+            shards: 2,
+            manifest_path: .Some("/pile/filefetti.manifest"),
+        }
+        assert out == summary_text(expected)
+        assert std.sys.Fs.exists("/pile/shard-00/fetti-0000.bin")?
+        assert std.sys.Fs.exists("/pile/shard-00/fetti-0004.bin")?
+        assert std.sys.Fs.exists("/pile/shard-01/fetti-0003.bin")?
+        assert std.sys.Fs.exists("/pile/filefetti.manifest")?
+    }
+}
+
+test "run quiet mode suppresses all output" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let args: Args = cli.parse<Args>([
+            "/pile",
+            "-n", "3",
+            "--max-size", "128",
+            "--no-manifest",
+            "--quiet",
+        ])?
+        assert run(args) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert std.sys.Fs.exists("/pile/fetti-0002.bin")?
+        assert !std.sys.Fs.exists("/pile/filefetti.manifest")?
+    }
+}
+
+test "run reports configuration errors on stderr and exits 2" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let args: Args = cli.parse<Args>([
+            "/pile",
+            "--min-size", "2KiB",
+            "--max-size", "1KiB",
+        ])?
+        assert run(args) == 2
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?
+            == "error: --min-size (2048 bytes) is larger than --max-size (1024 bytes)\n"
+        assert !std.sys.Fs.exists("/pile")?
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let args: Args = cli.parse<Args>(["/pile", "--max-size", "wat"])?
+        assert run(args) == 2
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid --max-size size 'wat'")
+        assert !std.sys.Fs.exists("/pile")?
+    }
+}
+
+test "run refuses existing files with exit 1 and suggests --force" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pile")?
+        std.sys.Fs.write_atomic("/pile/fetti-0000.bin", b"keep me")?
+        let args: Args = cli.parse<Args>(["/pile", "-n", "3", "--max-size", "1KiB", "--seed", "1"])?
+        assert run(args) == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?
+            == "error: '/pile/fetti-0000.bin' already exists; pass --force to overwrite\n"
+        assert std.sys.Fs.read_text("/pile/fetti-0000.bin")? == "keep me"
+        assert !std.sys.Fs.exists("/pile/fetti-0001.bin")?
+    }
+}

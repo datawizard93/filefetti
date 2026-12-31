@@ -1,0 +1,403 @@
+/// Pure tests for FileFetti's sizing, naming, formatting and configuration handling.
+namespace filefetti
+
+priv fn core_settings() -> Settings {
+    Settings {
+        target: "pile",
+        count: 10,
+        min_size: 0,
+        max_size: 1024,
+        distribution: Distribution.Skewed,
+        seed: 4660,
+        shards: 1,
+        force: false,
+        manifest: true,
+    }
+}
+
+priv fn accepts_size(text: str, want: u64) -> bool {
+    match parse_size(text) {
+        .Some(value) => value == want,
+        .None => false,
+    }
+}
+
+priv fn config_problem(args: Args) -> Option<ConfigProblem> {
+    try {
+        let _settings: Settings = settings_from_args(args)?
+        Option.None
+    } catch {
+        problem => Option.Some(problem),
+    }
+}
+
+priv fn has_problem(args: Args, want: ConfigProblem) -> bool {
+    match config_problem(args) {
+        .Some(problem) => problem == want,
+        .None => false,
+    }
+}
+
+priv fn rejects(s: Settings, want: ConfigProblem) -> bool {
+    match validate(s) {
+        .Some(problem) => problem == want,
+        .None => false,
+    }
+}
+
+priv fn within(plan: Vec<PlannedFile>, min_size: u64, max_size: u64) -> bool {
+    for entry in plan {
+        if entry.size < min_size || entry.size > max_size {
+            return false
+        }
+    }
+    true
+}
+
+test "parse_size accepts plain bytes and binary suffixes" {
+    assert accepts_size("0", 0)
+    assert accepts_size("1", 1)
+    assert accepts_size("512", 512)
+    assert accepts_size(" 12 B ", 12)
+    assert accepts_size("4K", 4096)
+    assert accepts_size("4kb", 4096)
+    assert accepts_size("4KiB", 4096)
+    assert accepts_size("64 KiB", 65536)
+    assert accepts_size("2m", 2_097_152)
+    assert accepts_size("2MiB", 2_097_152)
+    assert accepts_size("1GB", 1_073_741_824)
+    assert accepts_size("1gib", 1_073_741_824)
+}
+
+test "parse_size rejects malformed, fractional and overflowing values" {
+    assert parse_size("") is .None
+    assert parse_size("   ") is .None
+    assert parse_size("K") is .None
+    assert parse_size("1.5MiB") is .None
+    assert parse_size("-1") is .None
+    assert parse_size("+1") is .None
+    assert parse_size("0x10") is .None
+    assert parse_size("12XB") is .None
+    assert parse_size("4 K B") is .None
+    assert parse_size("999999999999999999999999") is .None
+    assert parse_size("18446744073709551615G") is .None
+}
+
+test "CLI defaults and options decode into Args" {
+    let defaults: Args = cli.parse<Args>(["pile"])?
+    assert defaults.target == "pile"
+    assert defaults.count == 100
+    assert defaults.min_size == "0"
+    assert defaults.max_size == "64KiB"
+    assert defaults.distribution is .Skewed
+    assert defaults.seed == 4660
+    assert defaults.shards == 1
+    assert !defaults.force && !defaults.no_manifest && !defaults.quiet
+
+    let chosen: Args = cli.parse<Args>([
+        "pile",
+        "-n", "7",
+        "--min-size", "1KiB",
+        "--max-size", "2MiB",
+        "--distribution", "boundaries",
+        "--seed", "99",
+        "--shards", "3",
+        "--force",
+        "--no-manifest",
+        "-q",
+    ])?
+    assert chosen.count == 7
+    assert chosen.min_size == "1KiB"
+    assert chosen.max_size == "2MiB"
+    assert chosen.distribution is .Boundaries
+    assert chosen.seed == 99
+    assert chosen.shards == 3
+    assert chosen.force && chosen.no_manifest && chosen.quiet
+}
+
+test "settings_from_args parses sizes and maps flags" {
+    let args: Args = cli.parse<Args>([
+        "pile",
+        "-n", "5",
+        "--min-size", "1KiB",
+        "--max-size", "2MiB",
+        "--distribution", "uniform",
+        "--seed", "42",
+        "--shards", "2",
+        "--force",
+        "--no-manifest",
+    ])?
+    let s: Settings = settings_from_args(args)?
+    assert s.target == "pile"
+    assert s.count == 5
+    assert s.min_size == 1024
+    assert s.max_size == 2_097_152
+    assert s.distribution is .Uniform
+    assert s.seed == 42
+    assert s.shards == 2
+    assert s.force
+    assert !s.manifest
+}
+
+test "settings_from_args reports bad sizes and invalid combinations" {
+    let bad_max: Args = cli.parse<Args>(["pile", "--max-size", "huge"])?
+    assert has_problem(bad_max, ConfigProblem.BadSize { flag: "max-size", text: "huge" })
+
+    let bad_min: Args = cli.parse<Args>(["pile", "--min-size", "1.5KiB"])?
+    assert has_problem(bad_min, ConfigProblem.BadSize { flag: "min-size", text: "1.5KiB" })
+
+    let zero: Args = cli.parse<Args>(["pile", "-n", "0"])?
+    assert has_problem(zero, ConfigProblem.ZeroCount)
+
+    let inverted: Args = cli.parse<Args>(["pile", "--min-size", "2KiB", "--max-size", "1KiB"])?
+    assert has_problem(inverted, ConfigProblem.MinAboveMax { min_size: 2048, max_size: 1024 })
+
+    let zero_shards: Args = cli.parse<Args>(["pile", "--shards", "0"])?
+    assert has_problem(zero_shards, ConfigProblem.ZeroShards)
+
+    let too_many_shards: Args = cli.parse<Args>(["pile", "-n", "2", "--shards", "3"])?
+    assert has_problem(too_many_shards, ConfigProblem.ShardsAboveCount { shards: 3, count: 2 })
+
+    let too_large: Args = cli.parse<Args>(["pile", "--max-size", "2GiB"])?
+    assert has_problem(too_large, ConfigProblem.MaxTooLarge { max_size: 2_147_483_648, limit: MAX_FILE_SIZE })
+
+    let too_many_files: Args = cli.parse<Args>(["pile", "-n", "1000001"])?
+    assert has_problem(too_many_files, ConfigProblem.CountTooLarge { count: 1_000_001, limit: MAX_COUNT })
+}
+
+test "settings_from_args accepts sizes up to exactly 1 GiB" {
+    let args: Args = cli.parse<Args>(["pile", "--min-size", "1GB", "--max-size", "1GiB"])?
+    let s: Settings = settings_from_args(args)?
+    assert MAX_FILE_SIZE == 1_073_741_824
+    assert s.min_size == MAX_FILE_SIZE
+    assert s.max_size == MAX_FILE_SIZE
+    let bytes: Args = cli.parse<Args>(["pile", "--max-size", "1073741824", "--distribution", "boundaries"])?
+    assert settings_from_args(bytes)?.max_size == MAX_FILE_SIZE
+}
+
+test "validate accepts boundary values and rejects each invalid field" {
+    assert validate(core_settings()) is .None
+    assert validate(Settings { min_size: MAX_FILE_SIZE, max_size: MAX_FILE_SIZE, ..core_settings() }) is .None
+    assert validate(Settings { shards: 10, ..core_settings() }) is .None
+    assert validate(Settings { count: MAX_COUNT, max_size: 0, ..core_settings() }) is .None
+
+    assert rejects(Settings { target: "", ..core_settings() }, ConfigProblem.NoTarget)
+    assert rejects(Settings { count: 0, ..core_settings() }, ConfigProblem.ZeroCount)
+    assert rejects(
+        Settings { count: MAX_COUNT + 1, ..core_settings() },
+        ConfigProblem.CountTooLarge { count: MAX_COUNT + 1, limit: MAX_COUNT },
+    )
+    assert rejects(
+        Settings { min_size: 2048, max_size: 1024, ..core_settings() },
+        ConfigProblem.MinAboveMax { min_size: 2048, max_size: 1024 },
+    )
+    assert rejects(
+        Settings { min_size: MAX_FILE_SIZE, max_size: MAX_FILE_SIZE + 1, ..core_settings() },
+        ConfigProblem.MaxTooLarge { max_size: MAX_FILE_SIZE + 1, limit: MAX_FILE_SIZE },
+    )
+    assert rejects(Settings { shards: 0, ..core_settings() }, ConfigProblem.ZeroShards)
+    assert rejects(
+        Settings { shards: 11, ..core_settings() },
+        ConfigProblem.ShardsAboveCount { shards: 11, count: 10 },
+    )
+}
+
+test "skewed plans are deterministic, bounded and span small to large" {
+    let plan: Vec<PlannedFile> = build_plan(256, 0, 65_536, Distribution.Skewed, 4660, 1)
+    let same: Vec<PlannedFile> = build_plan(256, 0, 65_536, Distribution.Skewed, 4660, 1)
+    let other: Vec<PlannedFile> = build_plan(256, 0, 65_536, Distribution.Skewed, 4661, 1)
+    assert plan == same
+    assert plan != other
+    let empties: u64 = 0
+    let tiny: u64 = 0
+    let large: u64 = 0
+    for entry in plan {
+        assert entry.size <= 65_536
+        if entry.size == 0 {
+            empties += 1
+        }
+        if entry.size <= 64 {
+            tiny += 1
+        }
+        if entry.size > 32_768 {
+            large += 1
+        }
+    }
+    assert plan.len() == 256
+    assert empties > 0
+    assert tiny > 0
+    assert large > 0
+}
+
+test "skewed plans respect tight and fixed ranges" {
+    assert within(build_plan(64, 500, 600, Distribution.Skewed, 1, 1), 500, 600)
+    let fixed: Vec<PlannedFile> = build_plan(8, 777, 777, Distribution.Skewed, 1, 1)
+    for entry in fixed {
+        assert entry.size == 777
+    }
+    let zero: Vec<PlannedFile> = build_plan(8, 0, 0, Distribution.Skewed, 1, 1)
+    for entry in zero {
+        assert entry.size == 0
+    }
+}
+
+test "uniform plans cover the whole requested interval" {
+    let plan: Vec<PlannedFile> = build_plan(128, 100, 200, Distribution.Uniform, 5, 1)
+    let lower: u64 = 0
+    let upper: u64 = 0
+    for entry in plan {
+        assert entry.size >= 100
+        assert entry.size <= 200
+        if entry.size < 150 {
+            lower += 1
+        } else {
+            upper += 1
+        }
+    }
+    assert lower > 0
+    assert upper > 0
+}
+
+test "boundaries plans include transfer edge sizes inside the range" {
+    let plan: Vec<PlannedFile> = build_plan(100, 0, 65_536, Distribution.Boundaries, 4660, 1)
+    let seen_zero: bool = false
+    let seen_one: bool = false
+    let seen_512: bool = false
+    let seen_4095: bool = false
+    let seen_4096: bool = false
+    let seen_4097: bool = false
+    let seen_65535: bool = false
+    let seen_65536: bool = false
+    for entry in plan {
+        assert entry.size >= 0
+        assert entry.size <= 65_536
+        if entry.size == 0 { seen_zero = true }
+        if entry.size == 1 { seen_one = true }
+        if entry.size == 512 { seen_512 = true }
+        if entry.size == 4095 { seen_4095 = true }
+        if entry.size == 4096 { seen_4096 = true }
+        if entry.size == 4097 { seen_4097 = true }
+        if entry.size == 65_535 { seen_65535 = true }
+        if entry.size == 65_536 { seen_65536 = true }
+    }
+    assert seen_zero && seen_one && seen_512
+    assert seen_4095 && seen_4096 && seen_4097
+    assert seen_65535 && seen_65536
+}
+
+test "boundaries plans reach the 1 GiB ceiling without exceeding it" {
+    let plan: Vec<PlannedFile> = build_plan(200, 0, MAX_FILE_SIZE, Distribution.Boundaries, 1, 1)
+    let seen_half: bool = false
+    let seen_top_minus_one: bool = false
+    let seen_top: bool = false
+    for entry in plan {
+        assert entry.size <= MAX_FILE_SIZE
+        if entry.size == 536_870_912 { seen_half = true }
+        if entry.size == MAX_FILE_SIZE - 1 { seen_top_minus_one = true }
+        if entry.size == MAX_FILE_SIZE { seen_top = true }
+    }
+    assert seen_half
+    assert seen_top_minus_one
+    assert seen_top
+}
+
+test "boundaries plans filter edges to the range and spread few files across it" {
+    let plan: Vec<PlannedFile> = build_plan(20, 100, 200, Distribution.Boundaries, 3, 1)
+    let seen_min: bool = false
+    let seen_128: bool = false
+    let seen_127: bool = false
+    let seen_129: bool = false
+    let seen_max: bool = false
+    for entry in plan {
+        assert entry.size >= 100
+        assert entry.size <= 200
+        if entry.size == 100 { seen_min = true }
+        if entry.size == 127 { seen_127 = true }
+        if entry.size == 128 { seen_128 = true }
+        if entry.size == 129 { seen_129 = true }
+        if entry.size == 200 { seen_max = true }
+    }
+    assert seen_min && seen_127 && seen_128 && seen_129 && seen_max
+
+    let few: Vec<PlannedFile> = build_plan(6, 0, 1024, Distribution.Boundaries, 4660, 1)
+    assert few.len() == 6
+    assert few[0].size == 0
+    assert few[5].size == 1024
+    for i in 1..6 {
+        assert few[i].size > few[i - 1].size
+    }
+}
+
+test "file names grow their zero padding with the count" {
+    let small: Vec<PlannedFile> = build_plan(6, 0, 1024, Distribution.Boundaries, 4660, 1)
+    assert small[0].rel_path == "fetti-0000.bin"
+    assert small[1].rel_path == "fetti-0001.bin"
+    assert small[5].rel_path == "fetti-0005.bin"
+
+    let wide: Vec<PlannedFile> = build_plan(10_001, 0, 16, Distribution.Uniform, 1, 1)
+    assert wide.len() == 10_001
+    assert wide[0].rel_path == "fetti-00000.bin"
+    assert wide[9999].rel_path == "fetti-09999.bin"
+    assert wide[10000].rel_path == "fetti-10000.bin"
+}
+
+test "shards spread files round-robin and pad directory names" {
+    let plan: Vec<PlannedFile> = build_plan(7, 0, 100, Distribution.Uniform, 1, 3)
+    assert plan[0].rel_path == "shard-00/fetti-0000.bin"
+    assert plan[1].rel_path == "shard-01/fetti-0001.bin"
+    assert plan[2].rel_path == "shard-02/fetti-0002.bin"
+    assert plan[3].rel_path == "shard-00/fetti-0003.bin"
+    assert plan[4].rel_path == "shard-01/fetti-0004.bin"
+    assert plan[5].rel_path == "shard-02/fetti-0005.bin"
+    assert plan[6].rel_path == "shard-00/fetti-0006.bin"
+    assert shard_folder(0, 1) == "shard-00"
+    assert shard_folder(7, 10) == "shard-07"
+    assert shard_folder(999, 1000) == "shard-999"
+}
+
+test "format_bytes rounds and carries between units" {
+    assert format_bytes(0) == "0 B"
+    assert format_bytes(512) == "512 B"
+    assert format_bytes(1023) == "1023 B"
+    assert format_bytes(1024) == "1 KiB"
+    assert format_bytes(1536) == "1.5 KiB"
+    assert format_bytes(2048) == "2 KiB"
+    assert format_bytes(65_536) == "64 KiB"
+    assert format_bytes(1_048_575) == "1 MiB"
+    assert format_bytes(1_048_576) == "1 MiB"
+    assert format_bytes(1_572_864) == "1.5 MiB"
+    assert format_bytes(1_073_741_824) == "1 GiB"
+    assert format_bytes(1_099_511_627_776) == "1 TiB"
+}
+
+test "summary_text handles plurals, shards and manifest presence" {
+    let with_manifest: Report = Report {
+        target: "pile",
+        count: 3,
+        total_bytes: 1536,
+        min_size: 0,
+        max_size: 1024,
+        distribution: .Skewed,
+        seed: 42,
+        shards: 2,
+        manifest_path: .Some("pile/filefetti.manifest"),
+    }
+    assert summary_text(with_manifest)
+        == "filefetti: 3 files, 1.5 KiB (1536 bytes) -> pile\n  seed 42, skewed, sizes 0 B..1 KiB, 2 shards\n  manifest: pile/filefetti.manifest\n"
+
+    let bare: Report = Report {
+        target: "one",
+        count: 1,
+        total_bytes: 512,
+        min_size: 512,
+        max_size: 512,
+        distribution: .Boundaries,
+        seed: 9,
+        shards: 1,
+        manifest_path: .None,
+    }
+    let text: str = summary_text(bare)
+    assert text.contains("filefetti: 1 file, 512 B (512 bytes) -> one\n")
+    assert text.contains("seed 9, boundaries, sizes 512 B..512 B, 1 shard\n")
+    assert text.contains("manifest: none\n")
+}

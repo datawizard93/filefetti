@@ -1,0 +1,111 @@
+/// FileFetti generation: materialise a plan on disk and write its manifest.
+namespace filefetti
+
+/// Writes every planned file into `settings.target` and, unless disabled, a manifest.
+///
+/// Existing files are refused unless `settings.force` is true. Collision checks happen before
+/// anything is created, so a refused run leaves the target untouched. The target directory and
+/// its shard directories are created when missing; unrelated files are left alone.
+///
+/// Each file's bytes come from `std.rand.stream_bytes` seeded by
+/// `splitmix_word(settings.seed, index)`, so the same settings produce identical files and an
+/// identical manifest in any target directory.
+pub fn generate(settings: Settings) -> Report needs { std.sys.Fs } fails { ConfigProblem, FileExists, std.sys.IoError } {
+    if validate(settings) is .Some(problem) {
+        fail problem
+    }
+    let plan: Vec<PlannedFile> = build_plan(
+        settings.count,
+        settings.min_size,
+        settings.max_size,
+        settings.distribution,
+        settings.seed,
+        settings.shards,
+    )
+    let total_bytes: u64 = 0
+    for entry in plan {
+        total_bytes += entry.size
+    }
+    if !settings.force {
+        for entry in plan {
+            let path: str = std.path.join(settings.target, entry.rel_path)
+            if std.sys.Fs.exists(path)? {
+                fail FileExists { path }
+            }
+        }
+        if settings.manifest {
+            let manifest_path: str = std.path.join(settings.target, MANIFEST_NAME)
+            if std.sys.Fs.exists(manifest_path)? {
+                fail FileExists { path: manifest_path }
+            }
+        }
+    }
+    std.sys.Fs.make_dir_all(settings.target)?
+    if settings.shards > 1 {
+        for shard in 0..settings.shards {
+            let shard_path: str = std.path.join(settings.target, shard_folder(shard, settings.shards))
+            std.sys.Fs.make_dir_all(shard_path)?
+        }
+    }
+    let manifest_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    if settings.manifest {
+        append_manifest_header(mut manifest_body, settings, total_bytes)
+    }
+    let index: u64 = 0
+    for entry in plan {
+        let path: str = std.path.join(settings.target, entry.rel_path)
+        let content_seed: u64 = std.rand.splitmix_word(settings.seed, index)
+        let bytes: Vec<u8> = std.rand.stream_bytes(content_seed, entry.size)
+        if settings.manifest {
+            let digest: str = std.enc.hex_32(std.hash.blake3(bytes))
+            append_manifest_row(mut manifest_body, entry.rel_path, entry.size, digest)
+        }
+        std.sys.Fs.write_atomic(path, bytes)?
+        index += 1
+    }
+    let manifest_path: Option<str> = if settings.manifest {
+        let path: str = std.path.join(settings.target, MANIFEST_NAME)
+        let manifest_bytes: Vec<u8> = std.bytes.Bytes.into_vec(move manifest_body)
+        std.sys.Fs.write_atomic(path, manifest_bytes)?
+        Option.Some(path)
+    } else {
+        Option.None
+    }
+    Report {
+        target: settings.target.clone(),
+        count: settings.count,
+        total_bytes,
+        min_size: settings.min_size,
+        max_size: settings.max_size,
+        distribution: settings.distribution,
+        seed: settings.seed,
+        shards: settings.shards,
+        manifest_path,
+    }
+}
+
+/// Writes the metadata comments and column header of the manifest.
+///
+/// Deliberately omits the target path so manifests generated with the same settings are
+/// byte-identical before and after a transfer, wherever the pile lands.
+priv fn append_manifest_header(mut out: std.bytes.Bytes, s: Settings, total_bytes: u64) {
+    out.push_str("# filefetti manifest v1\n")
+    out.push_str("# seed ${s.seed}\n")
+    out.push_str("# distribution ${s.distribution.label()}\n")
+    out.push_str("# count ${s.count}\n")
+    out.push_str("# min_size ${s.min_size}\n")
+    out.push_str("# max_size ${s.max_size}\n")
+    out.push_str("# shards ${s.shards}\n")
+    out.push_str("# total_bytes ${total_bytes}\n")
+    out.push_str("path\tsize\tblake3\n")
+}
+
+/// Appends one tab-separated manifest row.
+priv fn append_manifest_row(mut out: std.bytes.Bytes, rel_path: str, size: u64, digest: str) {
+    out.push_str(rel_path)
+    out.push_byte('\t')
+    out.push_u64(size)
+    out.push_byte('\t')
+    out.push_str(digest)
+    out.push_byte('\n')
+}
