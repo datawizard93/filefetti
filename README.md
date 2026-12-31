@@ -20,7 +20,10 @@ No third-party packages are needed; FileFetti uses only the Blood standard libra
 
 ## Build and test
 
+Simply install `blood` and build the binary:
+
 ```sh
+curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check
